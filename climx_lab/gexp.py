@@ -116,6 +116,37 @@ def predict_chunk(cfg, plan, cells, gall, thr, off):
         pf = _slope_t(tc, torch.log(G["pr"].mean(1).clamp(min=0) + 1e-9)).unsqueeze(0).expand(365, C)
     else:
         pf = W @ _slope_t(tc, torch.log(mon(G["pr"]).clamp(min=0) + 1e-9))
+    # quantile-dependent forced change (QDM-like): per month m and quantile level k, slope of the
+    # within-month k-th order statistic on Tf, minus the mean slope (mean change is in tsh)
+    L = cfg.get("tq", 0)
+    DQ = None
+    if L:
+        DQ = {}
+        for v in ("tasmax", "tasmin"):
+            out = []
+            for m in range(12):
+                dm = torch.as_tensor(np.where(M365 == m)[0], device=DEV)
+                S = torch.sort(G[v][:, dm, :], dim=1).values                   # (P, nd, C)
+                pos = torch.as_tensor(np.round(np.linspace(0, len(dm) - 1, L)).astype(int), device=DEV)
+                bq = _slope_t(tc, S[:, pos, :])                                # (L, C)
+                out.append(bq - bq.mean(0, keepdim=True))
+            DQ[v] = out
+        MDAYS = [torch.as_tensor(np.where(M365 == m)[0], device=DEV) for m in range(12)]
+    # re-centering: remove the analog-set mean of pool-year residuals about the fitted Tf line
+    rct, rcp = float(cfg.get("rct", 0)), float(cfg.get("rcp", 0))
+    RB = {}
+    if rct:
+        oK = torch.as_tensor(order[:, :K], device=DEV)
+        for v in ("tasmax", "tasmin"):
+            mm = mon(G[v])
+            res = mm - mm.mean(0, keepdim=True) - _slope_t(tc, mm).unsqueeze(0) * tc.view(-1, 1, 1)
+            RB[v] = rct * torch.einsum("dm,ymc->ydc", W, res[oK].mean(1))      # (Y, 365, C)
+    RP = None
+    if rcp:
+        oP = torch.as_tensor(order[:, :Kp], device=DEV)
+        lm = torch.log(G["pr"].mean(1).clamp(min=0) + 1e-9)
+        lres = lm - lm.mean(0, keepdim=True) - _slope_t(tc, lm).unsqueeze(0) * tc.view(-1, 1)
+        RP = torch.exp(-rcp * lres[oP].mean(1)).unsqueeze(1)                   # (Y, 1, C)
     th = {k: tt(v) for k, v in thr.items()}
     offd = tt(np.tile(off[M365], (86, 1)).astype(np.float32))
     midx = tt(M365).long()
@@ -134,11 +165,26 @@ def predict_chunk(cfg, plan, cells, gall, thr, off):
                 if g is not None:
                     mu = torch.einsum("ydc,dm->ymc", x, Mv)[:, midx]
                     x = mu + (x - mu) * torch.clamp(torch.exp(g[v].unsqueeze(0) * dT), 0.5, 2.0)
+                if DQ is not None:
+                    add = torch.zeros_like(x)
+                    for m in range(12):
+                        dm = MDAYS[m]; nd = len(dm)
+                        Xm = x[:, dm, :]
+                        u = torch.argsort(torch.argsort(Xm, dim=1), dim=1).float() / (nd - 1) * (L - 1)
+                        lo = u.floor().long().clamp(max=L - 2); w = u - lo
+                        tab = DQ[v][m].unsqueeze(0).expand(Y, L, C)
+                        q = torch.gather(tab, 1, lo) * (1 - w) + torch.gather(tab, 1, lo + 1) * w
+                        add[:, dm, :] = q * dT
+                    x = x + add
                 x = x + tsh[v].unsqueeze(0) * dT
+                if v in RB:
+                    x = x - RB[v]
                 if tsh2 is not None:
                     x = x + tsh2[v].unsqueeze(0) * dT2
                 d[v] = x.reshape(Y * 365, C)
         x = G["pr"][pidx] * torch.clamp(torch.exp(pf.unsqueeze(0) * dT), 0.5, 2.0)
+        if RP is not None:
+            x = x * RP
         d["pr"] = x.reshape(Y * 365, C)
         for v in d:
             d[v][-1] = float("nan")
@@ -211,7 +257,7 @@ def run(holdouts, cfg, save=False):
     cs = np.concatenate(used)
     for h in holdouts:
         tot, per = score({n: a[:, cs] for n, a in pred[h].items()}, {n: a[:, cs] for n, a in truth[h].items()}, land[cs])
-        desc = " ".join(f"{k}={cfg[k]}" for k in ("tf", "K", "Kp", "tmode", "vscale", "pmode", "aw")) + f" mode={cfg.get('mode', 'analog')} tw={cfg.get('tw', 0.0)}"
+        desc = " ".join(f"{k}={cfg[k]}" for k in ("tf", "K", "Kp", "tmode", "vscale", "pmode", "aw")) + f" mode={cfg.get('mode', 'analog')} tw={cfg.get('tw', 0.0)} tq={cfg.get('tq', 0)} rct={cfg.get('rct', 0)} rcp={cfg.get('rcp', 0)}"
         line = f"{h} {desc} {cfg['tag']} | {'FULL' if cfg['sub'] == 1 else 'SUB' + str(cfg['sub'])} {tot:.4f} | " + " ".join(f"{k}:{v:+.3f}" for k, v in per.items())
         print(line, flush=True)
         with open(REPO / "logs" / "gexp_results.txt", "a") as fh:

@@ -102,6 +102,18 @@ def run_block(args):
             anom = P[v] - Pm[v][:, M365]
             sd = np.sqrt(np.stack([(anom[:, M365 == m] ** 2).mean(1) for m in range(12)], 1))
             g[v] = slope(A, np.log(sd + 1e-3))                       # (12, nc)
+    L = int(cfg.get("tq", 0)); DQ = None
+    if L:
+        # quantile-dependent extra shift: slope on Tf of within-month order statistics, minus mean slope
+        DQ = {}
+        for v in ("tasmax", "tasmin"):
+            out = []
+            for m in range(12):
+                S = np.sort(P[v][:, M365 == m], axis=1)
+                pos = np.round(np.linspace(0, S.shape[1] - 1, L)).astype(int)
+                bq = slope(A, S[:, pos])                              # (L, nc)
+                out.append(bq - bq.mean(0, keepdims=True))
+            DQ[v] = out
     if cfg["pmode"] == "scale":
         bp = slope(A, np.log(P["pr"].mean(1) + 1e-9))               # (nc,)
         pfac = np.broadcast_to(bp, (365, nc))
@@ -117,6 +129,20 @@ def run_block(args):
         bq = slope(A, ratio)                                        # (nc,)
 
     Y = len(tgt_tf)
+    # re-centering: remove the analog-set mean of pool-year residuals about the fitted Tf line
+    def resid(y):
+        sh = y.shape; yy = y.reshape(sh[0], -1)
+        return (yy - A @ np.linalg.lstsq(A, yy, rcond=None)[0]).reshape(sh)
+    rct, rcp = float(cfg.get("rct", 0)), float(cfg.get("rcp", 0))
+    RB = {}
+    if rct:
+        for v in ("tasmax", "tasmin"):
+            res = resid(Pm[v])                                           # (P, 12, nc)
+            RB[v] = rct * np.einsum("dm,ymc->ydc", W365, res[order[:, :K]].mean(1))
+    RP = None
+    if rcp:
+        lres = resid(np.log(P["pr"].mean(1) + 1e-9))                     # (P, nc)
+        RP = np.exp(-rcp * lres[order[:, :Kp]].mean(1))[:, None, :]       # (Y, 1, nc)
     acc = None
     for r in range(Kp):
         pidx = order[:, r]
@@ -129,11 +155,24 @@ def run_block(args):
                     mu = Pm[v][pidx][:, M365]                       # (Y, 365, nc)
                     fac = np.exp((W365 @ g[v])[None] * dT[:, None, None])
                     x = mu + (x - mu) * np.clip(fac, 0.5, 2.0)
+                if DQ is not None:
+                    add = np.zeros_like(x)
+                    for m in range(12):
+                        dm = np.where(M365 == m)[0]; nd = len(dm)
+                        u = np.argsort(np.argsort(x[:, dm], axis=1), axis=1) / (nd - 1) * (L - 1)
+                        lo = np.minimum(np.floor(u).astype(int), L - 2); w = u - lo
+                        tab = DQ[v][m]                                  # (L, nc)
+                        ci = np.arange(x.shape[2])[None, None]
+                        q = tab[lo, ci] * (1 - w) + tab[lo + 1, ci] * w
+                        add[:, dm] = q * dT[:, None, None]
+                    x = x + add
                 if cfg["tmode"] == "feat":
                     dC = cfg["tc"] - cfg["pc"][pidx]                    # (Y, 2)
                     x = x + np.einsum("yf,fdc->ydc", dC, tB[v])
                 else:
                     x = x + tshift[v][None] * dT[:, None, None]
+                if v in RB:
+                    x = x - RB[v]
                 d[v] = x.reshape(Y * 365, -1)[:-1]
         x = P["pr"][pidx]
         if cfg["pmode"] == "feat":
@@ -145,7 +184,9 @@ def run_block(args):
             q = np.argsort(np.argsort(x, axis=1), axis=1) / 364.0
             z = np.clip((q - 0.8) / 0.15, -0.5, 1.0)
             f = f * np.exp(bq[None, None] * dT[:, None, None] * z)
-        d["pr"] = (x * np.clip(f, 0.5, 2.0)).reshape(Y * 365, -1)[:-1]
+        if RP is not None:
+            f = np.clip(f, 0.5, 2.0) * RP
+        d["pr"] = (x * np.clip(f, 0.5, 2.0) if RP is None else x * f).reshape(Y * 365, -1)[:-1]
         if r < K:
             d["tas"] = (d["tasmax"] + d["tasmin"]) / 2 + np.tile(off[M365], (Y, 1))[:-1]
             idx = F._indices_for(d, hb, 2015)
