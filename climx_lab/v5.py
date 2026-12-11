@@ -21,7 +21,7 @@ from climx_lab.landscore import score
 G1 = REPO / "cache" / "gexp"
 SSPS = ("ssp126", "ssp370", "ssp585")
 DEF = dict(taus=(8., 400.), tw=0.5, K=100, Kp=200, vscale=1, so2=0.0, tshrink=1.0, rct=0.0, rcp=0.0,
-           same=0.0, sdec=1.5, resid=0.0, rdec=3.0, pso2=0.0, psmooth=0, qdm=0, qs=0.8, qc=0.5, qeps=0.1, wd=0.0, pw=1, rso2=0.0, rL=1500.)
+           same=0.0, sdec=1.5, resid=0.0, rdec=3.0, pso2=0.0, psmooth=0, qdm=0, qs=0.8, qc=0.5, qeps=0.1, wd=0.0, pw=1, rso2=0.0, rL=1500., mrc=0.0, minf=1.0)
 QLV = (.3, .5, .7, .8, .9, .95, .98, .995)
 MIDD = np.cumsum([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]) - np.array([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]) / 2
 
@@ -120,7 +120,7 @@ def predict(cells, sel, cfg, pl, target):
     mon = lambda x: torch.einsum("pdc,dm->pmc", x, Mv)
     tc = t(ptf - ptf.mean()); ze = t(pe); st = (tc * tc).sum(); se = (ze * ze).sum()
     sl = lambda y, p, s: torch.tensordot(p, y - y.mean(0), dims=([0], [0])) / s
-    B, E, V, R = {}, {}, {}, {}
+    B, E, V, R, MR, INF = {}, {}, {}, {}, {}, {}
     if aer is not None:
         ds_ = open_forcings("ssp245"); la, lo = np.deg2rad(ds_.lat.values), np.deg2rad(ds_.lon.values)
         from climx_lab.landscore import _lats
@@ -139,9 +139,14 @@ def predict(cells, sel, cfg, pl, target):
         m = mon(G[v]); B[v] = sl(m, tc, st); E[v] = cfg["so2"] * sl(m, ze, se)
         if aer is not None:
             mm = m - m.mean(0); E[v + "_l"] = cfg["rso2"] * torch.einsum("pc,pmc->mc", zl, mm) / sl2
-        anom = G[v] - m[:, midx]; ls = torch.log(torch.sqrt(mon(anom * anom)) + 1e-3); V[v] = W @ sl(ls, tc, st); del anom
+        anom = G[v] - m[:, midx]; wv = mon(anom * anom); ls = torch.log(torch.sqrt(wv) + 1e-3); V[v] = W @ sl(ls, tc, st); del anom
         res = m - m.mean(0) - B[v] * tc.view(-1, 1, 1) - E[v] * ze.view(-1, 1, 1)
         if cfg["rct"]: R[v] = cfg["rct"] * torch.einsum("dm,ymc->ydc", W, res[torch.as_tensor(near[:, :K].copy())].mean(1))
+        if cfg["mrc"]:      # per-realization removal of a fraction of the analog year's own monthly-mean residual
+            a_ = cfg["mrc"]; sm_ = res[torch.as_tensor(near[:, :K].copy())].mean(1)          # (Y,12,C) analog-set mean
+            MR[v] = (res, sm_)
+            VI = ((res - res.mean(0)) ** 2).mean(0); WV = wv.mean(0)
+            INF[v] = W @ torch.sqrt(1 + cfg["minf"] * (1 - (1 - a_) ** 2) * VI / WV.clamp(min=1e-6))         # (365,C) variance-preserving inflation
     lp = torch.log(G["pr"].mean(1).clamp(min=0) + 1e-9); bp = sl(lp, tc, st); ep = cfg["pso2"] * sl(lp, ze, se); RP = None
     if cfg["rcp"]:
         res = lp - lp.mean(0) - bp * tc.view(-1, 1) - ep * ze.view(-1, 1)
@@ -169,8 +174,12 @@ def predict(cells, sel, cfg, pl, target):
         if r < K:
             for v in ("tasmax", "tasmin"):
                 x = G[v][p]
-                if cfg["vscale"]:
-                    mu = mon(x)[:, midx]; x = mu + (x - mu) * torch.exp(V[v] * dT).clamp(.5, 2)
+                if cfg["vscale"] or v in MR:
+                    mu = mon(x)[:, midx]; f_ = torch.exp(V[v] * dT).clamp(.5, 2) if cfg["vscale"] else 1.0
+                    if v in MR: f_ = f_ * INF[v]
+                    x = mu + (x - mu) * f_
+                if v in MR:
+                    x = x - cfg["mrc"] * torch.einsum("dm,ymc->ydc", W, MR[v][0][p] - MR[v][1])
                 x = x + cfg["tshrink"] * ((W @ B[v]) * dT + (W @ E[v]) * dE)
                 if aer is not None: x = x + (W @ E[v + "_l"]) * (tl - zl[p]).view(Y, 1, C)
                 if v in R: x = x - R[v]

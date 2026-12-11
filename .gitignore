@@ -215,3 +215,7 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Large model outputs (GBs; GitHub rejects files >100 MB)
+cache/
+submissions/
