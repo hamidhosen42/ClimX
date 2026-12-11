@@ -21,8 +21,9 @@ from climx_lab.landscore import score
 G1 = REPO / "cache" / "gexp"
 SSPS = ("ssp126", "ssp370", "ssp585")
 DEF = dict(taus=(8., 400.), tw=0.5, K=100, Kp=200, vscale=1, so2=0.0, tshrink=1.0, rct=0.0, rcp=0.0,
-           same=0.0, sdec=1.5, resid=0.0, rdec=3.0, pso2=0.0, psmooth=0, qdm=0, qs=0.8, qc=0.5, qeps=0.1, wd=0.0, pw=1, rso2=0.0, rL=1500., mrc=0.0, minf=1.0)
+           same=0.0, sdec=1.5, resid=0.0, rdec=3.0, pso2=0.0, psmooth=0, qdm=0, qs=0.8, qc=0.5, qeps=0.1, wd=0.0, pw=1, rso2=0.0, rL=1500., mrc=0.0, minf=1.0, tqm=0.0)
 QLV = (.3, .5, .7, .8, .9, .95, .98, .995)
+TLV = (.02, .05, .1, .25, .5, .75, .9, .95, .98)
 MIDD = np.cumsum([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]) - np.array([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]) / 2
 
 def conv(x, tau):
@@ -147,6 +148,16 @@ def predict(cells, sel, cfg, pl, target):
             MR[v] = (res, sm_)
             VI = ((res - res.mean(0)) ** 2).mean(0); WV = wv.mean(0)
             INF[v] = W @ torch.sqrt(1 + cfg["minf"] * (1 - (1 - a_) ** 2) * VI / WV.clamp(min=1e-6))         # (365,C) variance-preserving inflation
+    TQ = {}
+    QDT = [(torch.as_tensor(np.where(W365[:, m] > 0)[0]), t(W365[W365[:, m] > 0, m]).view(1, -1, 1)) for m in range(12)]
+    if cfg["tqm"]:
+        lvt = torch.tensor(TLV); pmt = float(ptf.mean())
+        for v in ("tasmax", "tasmin"):
+            Q = torch.empty(G[v].shape[0], 12, len(TLV), C)
+            for m in range(12):
+                dd = torch.as_tensor((np.arange(int(MIDD[m]) - 30, int(MIDD[m]) + 31)) % 365)
+                Q[:, m] = torch.quantile(G[v][:, dd], lvt, dim=1).permute(1, 0, 2)
+            Bq = sl(Q, tc, st); TQ[v] = (Q.mean(0), Bq, Bq - B[v][:, None]); del Q
     lp = torch.log(G["pr"].mean(1).clamp(min=0) + 1e-9); bp = sl(lp, tc, st); ep = cfg["pso2"] * sl(lp, ze, se); RP = None
     if cfg["rcp"]:
         res = lp - lp.mean(0) - bp * tc.view(-1, 1) - ep * ze.view(-1, 1)
@@ -181,6 +192,18 @@ def predict(cells, sel, cfg, pl, target):
                 if v in MR:
                     x = x - cfg["mrc"] * torch.einsum("dm,ymc->ydc", W, MR[v][0][p] - MR[v][1])
                 x = x + cfg["tshrink"] * ((W @ B[v]) * dT + (W @ E[v]) * dE)
+                if v in TQ:         # quantile-dependent extra shift: (q-slope - mean slope) * dT, interpolated in x
+                    Qm_, Bq_, Dq_ = TQ[v]; gs = t(ptf[ix] - pmt).view(Y, 1, 1); xo = G[v][p]; xa = torch.zeros_like(x)
+                    for m in range(12):
+                        dm, wm = QDT[m]
+                        ks = torch.cummax(Qm_[m][None] + Bq_[m][None] * gs, 1).values              # (Y, L, C)
+                        dl = cfg["tqm"] * cfg["tshrink"] * Dq_[m][None] * dT                       # (Y, L, C)
+                        xx = xo[:, dm]; f = dl[:, :1].expand_as(xx).clone()
+                        for j in range(len(TLV) - 1):
+                            k0 = ks[:, j:j + 1]; dk = (ks[:, j + 1:j + 2] - k0).clamp(min=1e-4)
+                            f += (dl[:, j + 1:j + 2] - dl[:, j:j + 1]) * ((xx - k0) / dk).clamp(0, 1)
+                        xa[:, dm] += wm * f
+                    x = x + xa
                 if aer is not None: x = x + (W @ E[v + "_l"]) * (tl - zl[p]).view(Y, 1, C)
                 if v in R: x = x - R[v]
                 d[v] = x.reshape(Y * 365, C)
