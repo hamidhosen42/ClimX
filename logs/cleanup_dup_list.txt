@@ -1,0 +1,13 @@
+data/full_land/hist_pr_1961_2014.npy
+data/full_land/hist_tasmax_1961_2014.npy
+data/full_land/hist_tasmin_1961_2014.npy
+data/full_land/ssp126_pr.npy
+data/full_land/ssp126_tasmax.npy
+data/full_land/ssp126_tasmin.npy
+data/full_land/ssp370_pr.npy
+data/full_land/ssp370_tas_2015_2024.npy
+data/full_land/ssp370_tasmax.npy
+data/full_land/ssp370_tasmin.npy
+data/full_land/ssp585_pr.npy
+data/full_land/ssp585_tasmax.npy
+data/full_land/ssp585_tasmin.npy

@@ -65,11 +65,16 @@ def load_years(scn, var, cells) -> tuple[np.ndarray, np.ndarray]:
 
 def tas_offset(cells) -> np.ndarray:
     """(12, n_cells) monthly mean of tas - (tasmax+tasmin)/2 from ssp370 2015-2024."""
-    tas = np.load(LAND / "ssp370_tas_2015_2024.npy", mmap_mode="r")
-    n = tas.shape[0]
-    tx = _decode("tasmax", np.asarray(np.load(LAND / "ssp370_tasmax.npy", mmap_mode="r")[:n, cells]))
-    tn = _decode("tasmin", np.asarray(np.load(LAND / "ssp370_tasmin.npy", mmap_mode="r")[:n, cells]))
-    d = _decode("tas", np.asarray(tas[:, cells])) - (tx + tn) / 2
+    def rows(tag, n=None):                               # (n_days, cells); prefers the cell-major .T copy
+        tp = LAND / f"{tag}.T.npy"
+        if tp.exists():
+            a = np.load(tp, mmap_mode="r")
+            return np.asarray(a[cells[0]:cells[-1] + 1][cells - cells[0], :n]).T
+        return np.asarray(np.load(LAND / f"{tag}.npy", mmap_mode="r")[:n, cells])
+    tas = rows("ssp370_tas_2015_2024"); n = tas.shape[0]
+    tx = _decode("tasmax", rows("ssp370_tasmax", n))
+    tn = _decode("tasmin", rows("ssp370_tasmin", n))
+    d = _decode("tas", tas) - (tx + tn) / 2
     doy_month = _doy_month()
     m = doy_month[np.arange(n) % 365]
     return np.stack([d[m == i].mean(0) for i in range(12)])

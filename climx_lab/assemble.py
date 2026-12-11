@@ -16,6 +16,9 @@ def grid(z, fill):
     return xr.Dataset(out, coords={"time": np.arange(2015, 2101), "lat": np.asarray(LAT, float), "lon": np.asarray(LON, float)})
 
 def lite_fill():
+    f = REPO / "submissions/ocean_fill.npz"            # ocean values (unscored) saved from an earlier full submission
+    if f.exists():
+        z = np.load(f); return {n: z[n] for n in INDEX_COLS}
     lite = xr.open_dataset(REPO / "submissions/analog_lite_k50_indices.nc").sortby("lat").sortby("lon")
     up = lite.interp(lat=np.asarray(LAT, float), lon=np.asarray(LON, float), method="nearest", kwargs={"fill_value": "extrapolate"})
     return {n: up[n].transpose("time", "lat", "lon").values.astype(np.float32) for n in INDEX_COLS}

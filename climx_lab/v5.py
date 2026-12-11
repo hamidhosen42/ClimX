@@ -14,14 +14,14 @@ os.environ.setdefault("OMP_NUM_THREADS", "2")
 import numpy as np, pandas as pd, torch
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from climx_lab import full_pipeline as F, tindex as TI
-from climx_lab.core import INDEX_COLS, REPO, annual_forcings, load_daily
+from climx_lab.core import INDEX_COLS, REPO, annual_forcings, load_daily, annual_aerosol_maps, open_forcings
 from climx_lab.analog import erf_table, gmt
 from climx_lab.exp import M365, W365
 from climx_lab.landscore import score
 G1 = REPO / "cache" / "gexp"
 SSPS = ("ssp126", "ssp370", "ssp585")
 DEF = dict(taus=(8., 400.), tw=0.5, K=100, Kp=200, vscale=1, so2=0.0, tshrink=1.0, rct=0.0, rcp=0.0,
-           same=0.0, sdec=1.5, resid=0.0, rdec=3.0, pso2=0.0, psmooth=0, qdm=0, qs=0.8, qc=0.5, qeps=0.1, wd=0.0, pw=1)
+           same=0.0, sdec=1.5, resid=0.0, rdec=3.0, pso2=0.0, psmooth=0, qdm=0, qs=0.8, qc=0.5, qeps=0.1, wd=0.0, pw=1, rso2=0.0, rL=1500.)
 QLV = (.3, .5, .7, .8, .9, .95, .98, .995)
 MIDD = np.cumsum([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]) - np.array([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]) / 2
 
@@ -55,6 +55,8 @@ def plan(target, cfg):
     pool = [("hist", F.HIST_FROM + i) for i in range(n - h0)] + [(s, 2015 + i) for s in train for i in range(86)]
     ptf = np.concatenate([T[train[0]][h0:n]] + [T[s][n:] for s in train])
     ttf = T[target][n:].copy()
+    if cfg.get("oracle") and target != "ssp245":                       # CV diagnostic only: true smoothed GMST
+        g = c["g_" + target]; ttf = np.convolve(np.pad(g, 5, mode="edge"), np.ones(11) / 11, "valid")
     r = np.mean([c["g_" + s] - T[s][n:] for s in train], 0)
     r = np.convolve(np.pad(r, 2, mode="edge"), [.05, .25, .4, .25, .05], "valid")
     ttf = ttf + cfg["resid"] * r * np.exp(-np.arange(86) / cfg["rdec"])
@@ -86,12 +88,20 @@ def plan(target, cfg):
             w = np.exp(-(dist[i, order[i]] - dist[i, order[i]].min()) / cfg["wd"])
             w[~ns] = w[:cfg["K"]][ns[:cfg["K"]]].mean(); wts[i] = np.round(4 * w)   # integer repeat counts
     # (a repeat count n means that realization appears n times; the index maps are then an unweighted mean)
-    return pool, ptf, pe, ttf, te, order, near, wts
+    aer = None
+    if cfg["rso2"]:
+        hm = annual_aerosol_maps("hist")
+        cv2 = lambda a: np.apply_along_axis(lambda v: conv(v, 2.0), 0, a)
+        sm = {s: cv2(np.concatenate([hm, annual_aerosol_maps(s)]))[n:] for s in train + [target]}
+        pm_ = np.concatenate([cv2(hm)[h0:n]] + [sm[s] for s in train]); aer = (pm_, sm[target])
+    return pool, ptf, pe, ttf, te, order, near, wts, aer
 
 @torch.no_grad()
 def predict(cells, sel, cfg, pl, target):
-    pool, ptf, pe, ttf, te, order, near, wts = pl
-    wT = wts[:, :cfg['K']] / wts[:, :cfg['K']].sum(1, keepdims=True); wP = (wts if cfg['pw'] else np.ones_like(wts))[:, :cfg['Kp']]; wP = wP / wP.sum(1, keepdims=True)
+    pool, ptf, pe, ttf, te, order, near, wts, aer = pl
+    if cfg.get("half") is not None:                                   # diagnostic: keep only odd/even slots
+        wts = wts.copy(); wts[:, (np.arange(wts.shape[1]) % 2) != cfg["half"]] = 0
+    wT = wts[:, :cfg['K']] / wts[:, :cfg['K']].sum(1, keepdims=True); wP = (wts if cfg['pw'] else (wts > 0).astype(float) if cfg.get('half') is not None else np.ones_like(wts))[:, :cfg['Kp']]; wP = wP / wP.sum(1, keepdims=True)
     t = lambda a: torch.as_tensor(np.ascontiguousarray(a, np.float32))
     scns = ["hist"] + [s for s in SSPS if s != target]
     data = {v: {s: F.load_years(s, v, cells)[0][:, :, sel] for s in scns} for v in F.TVARS}
@@ -111,8 +121,24 @@ def predict(cells, sel, cfg, pl, target):
     tc = t(ptf - ptf.mean()); ze = t(pe); st = (tc * tc).sum(); se = (ze * ze).sum()
     sl = lambda y, p, s: torch.tensordot(p, y - y.mean(0), dims=([0], [0])) / s
     B, E, V, R = {}, {}, {}, {}
+    if aer is not None:
+        ds_ = open_forcings("ssp245"); la, lo = np.deg2rad(ds_.lat.values), np.deg2rad(ds_.lon.values)
+        from climx_lab.landscore import _lats
+        gi = np.load(F.LAND / "land_index.npy")[cells[sel]]
+        cla, clo = np.deg2rad(_lats[gi // 288]), np.deg2rad((gi % 288) * 1.25)
+        LA, LO = np.meshgrid(la, lo, indexing="ij")
+        cosd = np.sin(cla)[:, None] * np.sin(LA.ravel())[None] + np.cos(cla)[:, None] * np.cos(LA.ravel())[None] * np.cos(clo[:, None] - LO.ravel()[None])
+        dkm = 6371 * np.arccos(np.clip(cosd, -1, 1))
+        kw = np.exp(-0.5 * (dkm / cfg["rL"]) ** 2) * np.cos(LA.ravel())[None]; kw /= kw.sum(1, keepdims=True)
+        lp_ = aer[0].reshape(len(aer[0]), -1) @ kw.T; lt_ = aer[1].reshape(86, -1) @ kw.T     # (P,C), (Y,C)
+        g_ = lp_.std() + 1e-30; lp_, lt_ = lp_ / g_, lt_ / g_
+        A_ = np.column_stack([np.ones(len(ptf)), ptf]); q_ = np.linalg.lstsq(A_, lp_, rcond=None)[0]
+        zl = lp_ - A_ @ q_; tl = lt_ - np.column_stack([np.ones(86), ttf]) @ q_
+        sc_ = zl.std(0) + 1e-30; zl, tl = t(zl / sc_), t(tl / sc_); sl2 = (zl * zl).sum(0)
     for v in ("tasmax", "tasmin"):
         m = mon(G[v]); B[v] = sl(m, tc, st); E[v] = cfg["so2"] * sl(m, ze, se)
+        if aer is not None:
+            mm = m - m.mean(0); E[v + "_l"] = cfg["rso2"] * torch.einsum("pc,pmc->mc", zl, mm) / sl2
         anom = G[v] - m[:, midx]; ls = torch.log(torch.sqrt(mon(anom * anom)) + 1e-3); V[v] = W @ sl(ls, tc, st); del anom
         res = m - m.mean(0) - B[v] * tc.view(-1, 1, 1) - E[v] * ze.view(-1, 1, 1)
         if cfg["rct"]: R[v] = cfg["rct"] * torch.einsum("dm,ymc->ydc", W, res[torch.as_tensor(near[:, :K].copy())].mean(1))
@@ -137,6 +163,7 @@ def predict(cells, sel, cfg, pl, target):
         QD = [(torch.as_tensor(np.where(W365[:, m] > 0)[0]), t(W365[W365[:, m] > 0, m]).view(1, -1, 1)) for m in range(12)]
     offd = t(np.tile(off[M365], (Y, 1))); acc = None
     for r in range(Kp):
+        if cfg.get("half") is not None and r % 2 != cfg["half"]: continue
         ix = order[:, r]; p = torch.as_tensor(ix.copy())
         dT = t(ttf - ptf[ix]).view(Y, 1, 1); dE = t(te - pe[ix]).view(Y, 1, 1); d = {}
         if r < K:
@@ -145,6 +172,7 @@ def predict(cells, sel, cfg, pl, target):
                 if cfg["vscale"]:
                     mu = mon(x)[:, midx]; x = mu + (x - mu) * torch.exp(V[v] * dT).clamp(.5, 2)
                 x = x + cfg["tshrink"] * ((W @ B[v]) * dT + (W @ E[v]) * dE)
+                if aer is not None: x = x + (W @ E[v + "_l"]) * (tl - zl[p]).view(Y, 1, C)
                 if v in R: x = x - R[v]
                 d[v] = x.reshape(Y * 365, C)
         if cfg["qdm"]:
